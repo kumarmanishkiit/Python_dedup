@@ -1,0 +1,136 @@
+import xml.etree.ElementTree as ET
+import json
+import os
+import re
+
+
+# ------------------ Namespace Handling ------------------
+
+def strip_ns(tag):
+    return tag.split('}')[-1] if '}' in tag else tag
+
+
+def strip_namespace(tree):
+    for elem in tree.iter():
+        m = re.match(r'\{.*\}(.*)', elem.tag)
+        if m:
+            elem.tag = m.group(1)
+    return tree
+
+
+# ------------------ XML → Dict ------------------
+
+def element_to_dict(el):
+    return {
+        "tag": strip_ns(el.tag),
+        "attributes": dict(el.attrib),
+        "text": (el.text or "").strip(),
+        "children": sorted(
+            [element_to_dict(child) for child in el],
+            key=lambda x: json.dumps(x, sort_keys=True)
+        )
+    }
+
+
+# ------------------ Salesforce-aware Unique ID ------------------
+
+def get_unique_id(el):
+    tag = strip_ns(el.tag)
+
+    ID_TAG_MAP = {
+        "fieldPermissions": "field",
+        "objectPermissions": "object",
+        "userPermissions": "name",
+        "classAccesses": "apexClass",
+        "pageAccesses": "apexPage",
+        "layoutAssignments": "layout"
+    }
+
+    id_tag = ID_TAG_MAP.get(tag)
+
+    if id_tag:
+        found = el.find(id_tag)
+        if found is not None and found.text:
+            return f"{tag}:{found.text}"
+
+    # Fallback (stable hash)
+    raw = ET.tostring(el, encoding="utf-8")
+    return f"{tag}:{hash(raw)}"
+
+
+# ------------------ Diff Engine ------------------
+
+def run_xml_diff_to_json(file1_path, file2_path, output_json_path):
+    if not os.path.exists(file1_path) or not os.path.exists(file2_path):
+        raise FileNotFoundError("One or both input files do not exist")
+
+    tree1 = strip_namespace(ET.parse(file1_path))
+    tree2 = strip_namespace(ET.parse(file2_path))
+
+    root1 = tree1.getroot()
+    root2 = tree2.getroot()
+
+    data1 = {get_unique_id(child): child for child in root1}
+    data2 = {get_unique_id(child): child for child in root2}
+
+    diff = {
+        "changed": [],
+        "added": [],
+        "removed": []
+    }
+
+    all_keys = set(data1.keys()).union(data2.keys())
+
+    for key in sorted(all_keys):
+        node1 = data1.get(key)
+        node2 = data2.get(key)
+
+        if node1 is not None and node2 is not None:
+            d1 = element_to_dict(node1)
+            d2 = element_to_dict(node2)
+
+            if d1 != d2:
+                diff["changed"].append({
+                    "key": key,
+                    "before": d1,
+                    "after": d2
+                })
+
+        elif node1 is None:
+            diff["added"].append({
+                "key": key,
+                "after": element_to_dict(node2)
+            })
+
+        else:
+            diff["removed"].append({
+                "key": key,
+                "before": element_to_dict(node1)
+            })
+
+    with open(output_json_path, "w", encoding="utf-8") as f:
+        json.dump(diff, f, indent=2, sort_keys=True)
+
+    print(
+        f"Diff complete → {output_json_path}\n"
+        f"Changed: {len(diff['changed'])}, "
+        f"Added: {len(diff['added'])}, "
+        f"Removed: {len(diff['removed'])}"
+    )
+
+
+# ------------------ Runner ------------------
+
+if __name__ == "__main__":
+    base_path = "/Users/manish.kumar/Documents/GitHub/crmtech-salesforce-platform/force-app/main/default/"
+    metadata_type = "profiles"
+
+    file1 = "10gen Support.profile-meta.xml"
+    file2 = "10gen Support Manager %28INSIDER%29.profile-meta.xml"
+
+    input_file1 = os.path.join(base_path, metadata_type, file1)
+    input_file2 = os.path.join(base_path, metadata_type, file2)
+
+    output_json = os.path.join(base_path, metadata_type, "ProfileDiff.json")
+
+    run_xml_diff_to_json(input_file1, input_file2, output_json)
