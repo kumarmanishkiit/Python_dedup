@@ -1,0 +1,132 @@
+import xml.etree.ElementTree as ET
+from xml.dom import minidom
+import os
+import re
+
+
+def strip_ns(tag):
+    """Removes the {url} prefix from tags."""
+    return tag.split('}')[-1] if '}' in tag else tag
+
+def strip_namespace(tree):
+    """
+    Remove namespaces from parsed XML to simplify tag matching.
+    """
+    for elem in tree.iter():
+        m = re.match(r'\{.*\}(.*)', elem.tag)
+        if m:
+            elem.tag = m.group(1)
+    return tree
+
+
+def element_to_dict(el):
+    """
+    Converts an XML element into a nested dictionary for total comparison.
+    This handles all inner attributes and values.
+    """
+    res = {
+        'tag': strip_ns(el.tag),
+        'attributes': el.attrib,
+        'text': (el.text or '').strip(),
+        'children': []
+    }
+
+    # Sort children by a unique Salesforce key (field, name, etc)
+    # so order doesn't matter.
+    sorted_children = sorted(list(el), key=lambda x: get_unique_id(x))
+    for child in sorted_children:
+        res['children'].append(element_to_dict(child))
+    return res
+
+
+def get_unique_id(el):
+    """Finds the identifying value for a Salesforce block."""
+    tag = strip_ns(el.tag)
+    # Look for the identifier tags Salesforce uses
+    for id_tag in ['field', 'name', 'apexClass', 'page', 'layout', 'userPermission','enabled']:
+        found = el.find(f'.//{{*}}{id_tag}')
+        if found is not None and found.text:
+            return f"{tag}:{found.text}"
+    # Fallback to a string of the whole element if no ID found
+    #return ET.tostring(el, encoding='unicode')
+    return f"{strip_ns(el.tag)}:{hash(ET.tostring(el, encoding='utf-8'))}"
+
+
+def run_xml_diff(file1_path, file2_path, output_path):
+    if not os.path.exists(file1_path) or not os.path.exists(file2_path):
+        print("File paths invalid.")
+        return
+
+    # Parse files
+    tree1 = ET.parse(file1_path)
+    tree1 = strip_namespace(tree1)
+    root1 = tree1.getroot()
+
+    tree2 = ET.parse(file2_path)
+    tree2 = strip_namespace(tree2)
+    root2 = tree2.getroot()
+
+    # Build dictionaries of every top-level node (e.g., every <fieldPermissions> block)
+    # We use the unique ID as the key
+    data1 = {get_unique_id(child): child for child in root1}
+    data2 = {get_unique_id(child): child for child in root2}
+
+    # New XML root for output
+    diff_root = ET.Element(strip_ns(root2.tag))
+    diff_count = 0
+
+    all_keys = set(data1.keys()).union(set(data2.keys()))
+
+    for key in sorted(all_keys):
+        node1 = data1.get(key)
+        node2 = data2.get(key)
+
+        # 1. Check if it exists in both
+        if node1 is not None and node2 is not None:
+            # Convert both to dicts for deep comparison
+            dict1 = element_to_dict(node1)
+            dict2 = element_to_dict(node2)
+
+            if dict1 != dict2:
+                # Value or inner attribute changed
+                diff_root.append(ET.Comment(f" CHANGED: {key} "))
+                #diff_root.append(node2)
+                diff_count += 1
+        else:
+            # 2. It was added or removed
+            status = "ADDED" if node1 is None else "REMOVED"
+            source_node = node2 if node1 is None else node1
+            diff_root.append(ET.Comment(f" {status}: {key} "))
+            #diff_root.append(source_node)
+            diff_count += 1
+
+    if diff_count > 0:
+        # Save output
+        xml_str = ET.tostring(diff_root, encoding='utf-8')
+        pretty_xml = minidom.parseString(xml_str).toprettyxml(indent="  ")
+        with open(output_path, "w", encoding="utf-8") as f:
+            f.write(pretty_xml)
+        print(f"Done! Created {output_path} with {diff_count} differences.")
+    else:
+        print(
+            "Files are still identical. Check if your files contain namespaces other than http://soap.sforce.com/2006/04/metadata")
+
+
+if __name__ == "__main__":
+
+    base_path = "/Users/manish.kumar/Documents/GitHub/crmtech-salesforce-platform/force-app/main/default/"
+    metadata_type = "profiles"
+    filename1 = "10gen Support"
+    filename2 = "10gen Support Manager %28INSIDER%29"
+    output_filename = "Diff"
+    extension = ".profile-meta.xml"
+
+    input_file1 = base_path + metadata_type + "/" + filename1 + extension
+    input_file2 = base_path + metadata_type + "/" + filename2 + extension
+    output_path = base_path + metadata_type + "/" + output_filename + extension
+
+    run_xml_diff(
+        input_file1,
+        input_file2,
+        output_path
+    )
