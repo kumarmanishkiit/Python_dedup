@@ -1,0 +1,158 @@
+import os
+import xml.etree.ElementTree as ET
+from xml.dom import minidom
+import re
+import copy
+
+base_path = "/Users/manish.kumar/Documents/GitHub/sf/force-app/main/default/"
+
+
+def prettify_xml(elem):
+    """Pretty-print XML without adding extra blank lines."""
+    rough = ET.tostring(elem, encoding="UTF-8")
+    parsed = minidom.parseString(rough)
+
+    # Remove empty text nodes to avoid extra newlines
+    for node in parsed.getElementsByTagName("*"):
+        for child in list(node.childNodes):
+            if child.nodeType == child.TEXT_NODE and not child.data.strip():
+                node.removeChild(child)
+
+    return parsed.toprettyxml(indent="    ", encoding="UTF-8").decode("UTF-8")
+
+
+# Profile visibility → PermissionSet visibility mapping
+TAB_VISIBILITY_MAP = {
+    "DefaultOn": "Visible",
+    "DefaultOff": "Available",
+    "Hidden": "None"
+}
+
+def strip_namespace(tree):
+    """
+    Remove namespaces from parsed XML to simplify tag matching.
+    """
+    for elem in tree.iter():
+        m = re.match(r'\{.*\}(.*)', elem.tag)
+        if m:
+            elem.tag = m.group(1)
+    return tree
+
+def convert_profile_to_permissionset(profile_path, output_path):
+    if not os.path.exists(profile_path):
+        raise FileNotFoundError(f"Profile file not found: {profile_path}")
+
+    base_name = os.path.basename(profile_path)
+    name = base_name.replace(".profile-meta.xml", "")
+
+    base_label = os.path.basename(output_path)
+    label_name = base_label.replace(".permissionset-meta.xml", "")
+
+    # Parse profile XML
+    tree = ET.parse(profile_path)
+    tree = strip_namespace(tree)
+    profile_root = tree.getroot()
+
+    # Create PermissionSet root
+    ps_root = ET.Element("PermissionSet", xmlns="http://soap.sforce.com/2006/04/metadata")
+
+    # Elements to copy as-is
+    allowed_tags = [
+        "classAccesses",
+        "pageAccesses",
+        "fieldPermissions",
+        "objectPermissions",
+        "customPermissions",
+        "userPermissions",
+        "agentAccesses",
+        "customMetadataTypeAccesses",
+        "customSettingAccesses",
+        "emailRoutingAddressAccesses",
+        "externalCredentialPrincipalAccesses",
+        "externalDataSourceAccesses",
+        "flowAccesses",
+        "ServicePresenceStatusAccesses",
+    ]
+
+    # Add description tag
+    description = ET.SubElement(ps_root, "description")
+    description.text = f"Created from Profile: {name}"
+
+    # Add required label
+    label = ET.SubElement(ps_root, "label")
+    label.text = label_name
+
+    # Add hasActivationRequired
+    activation = ET.SubElement(ps_root, "hasActivationRequired")
+    activation.text = "false"
+
+    # Add license
+    license_label = ET.SubElement(ps_root, "license")
+    license_label.text = "Salesforce"
+
+    # applicationVisibilities: copy only if visible = true, remove <default>
+    for app in profile_root.findall("applicationVisibilities"):
+        visible_text = app.findtext("visible")
+        if visible_text and visible_text.lower() == "true":
+            app_copy = copy.deepcopy(app)
+            default_elem = app_copy.find("default")
+            if default_elem is not None:
+                app_copy.remove(default_elem)
+            ps_root.append(app_copy)
+
+    # recordTypeVisibilities: copy only if visible = true, remove <default>
+    for app in profile_root.findall("recordTypeVisibilities"):
+        visible_text = app.findtext("visible")
+        if visible_text and visible_text.lower() == "true":
+            app_copy = copy.deepcopy(app)
+            default_elem = app_copy.find("default")
+            if default_elem is not None:
+                app_copy.remove(default_elem)
+
+            person_account_default_elem = app_copy.find("personAccountDefault")
+            if person_account_default_elem is not None:
+                app_copy.remove(person_account_default_elem)
+            ps_root.append(app_copy)
+
+    # Copy valid tags as is without modification
+    for tag in allowed_tags:
+        for elem in profile_root.findall(tag):
+            ps_root.append(elem)
+
+    # Convert tabVisibilities → tabSettings
+    for tv in profile_root.findall("tabVisibilities"):
+        tab_name = tv.findtext("tab")
+        visibility_raw = tv.findtext("visibility")
+
+        if visibility_raw == "Hidden" or tab_name is None:
+            continue  # Skip hidden or blank tabs
+
+        # Create tabSettings node
+        tab_settings = ET.SubElement(ps_root, "tabSettings")
+        ET.SubElement(tab_settings, "tab").text = tab_name
+        ET.SubElement(tab_settings, "visibility").text = TAB_VISIBILITY_MAP.get(visibility_raw, visibility_raw)
+
+    # Write PermissionSet XML
+    with open(output_path, "w", encoding="UTF-8") as f:
+        f.write(prettify_xml(ps_root))
+
+    print(f"PermissionSet created: {output_path}")
+
+
+if __name__ == "__main__":
+
+    metadata_type = "profiles"
+    filenames = ["10gen Partner Management %28INSIDER%29"]
+    extension = ".profile-meta.xml"
+    new_file_name = "MDB_Base_Partner_Management"
+    new_file_extension = ".permissionset-meta.xml"
+
+    for file_name in filenames:
+        print(f"\nProcessing file: {file_name}")
+        input_file = base_path + metadata_type + "/" + file_name + extension
+        #input_file = "/Users/manish.kumar/Documents/GitHub/" + metadata_type + "/" + file_name + extension
+        outputfile = base_path + "permissionsets" + "/" + new_file_name + new_file_extension
+
+        convert_profile_to_permissionset(input_file, outputfile)
+
+    print(f"\n✅ Processing finished successfully!")
