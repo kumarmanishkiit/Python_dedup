@@ -1,0 +1,166 @@
+import xml.etree.ElementTree as ET
+import csv
+import os
+import re
+
+
+# ---------------- Namespace Handling ----------------
+
+def strip_ns(tag):
+    return tag.split("}")[-1] if "}" in tag else tag
+
+
+def strip_namespace(tree):
+    for el in tree.iter():
+        m = re.match(r"\{.*\}(.*)", el.tag)
+        if m:
+            el.tag = m.group(1)
+    return tree
+
+
+# ---------------- Salesforce-aware Unique ID ----------------
+
+def get_unique_id(el):
+    tag = strip_ns(el.tag)
+
+    ID_TAG_MAP = {
+        "fieldPermissions": "field",
+        "objectPermissions": "object",
+        "userPermissions": "name",
+        "classAccesses": "apexClass",
+        "pageAccesses": "apexPage",
+        "layoutAssignments": "layout",
+        "tabVisibilities": "tab",
+        "recordTypeVisibilities": "recordType",
+        "applicationVisibilities": "application",
+        "customPermissions": "name"
+    }
+
+    id_tag = ID_TAG_MAP.get(tag)
+    if id_tag:
+        found = el.find(id_tag)
+        if found is not None and found.text:
+            return f"{tag}:{found.text}"
+
+    # Last resort: tag only (still deterministic)
+    return tag
+
+
+# ---------------- XML → Flat Path Map ----------------
+
+def flatten_element(el, prefix=""):
+    """
+    Converts:
+      <readable>true</readable>
+    into:
+      { "readable": "true" }
+    """
+    result = {}
+
+    for child in el:
+        tag = strip_ns(child.tag)
+        path = f"{prefix}.{tag}" if prefix else tag
+
+        if list(child):
+            result.update(flatten_element(child, path))
+        else:
+            result[path] = (child.text or "").strip()
+
+    return result
+
+
+# ---------------- Diff Engine ----------------
+
+def run_xml_diff_to_csv(file1, file2, output_csv):
+    tree1 = strip_namespace(ET.parse(file1))
+    tree2 = strip_namespace(ET.parse(file2))
+
+    root1 = tree1.getroot()
+    root2 = tree2.getroot()
+
+    data1 = {get_unique_id(child): child for child in root1}
+    data2 = {get_unique_id(child): child for child in root2}
+
+    file1_name = os.path.basename(file1).split(".", 1)[0]
+    file2_name = os.path.basename(file2).split(".", 1)[0]
+
+    rows = []
+
+    all_keys = set(data1.keys()).union(data2.keys())
+
+    for key in sorted(all_keys):
+        node1 = data1.get(key)
+        node2 = data2.get(key)
+
+        perm_type, perm_name = key.split(":", 1) if ":" in key else (key, "")
+
+        if node1 is not None and node2 is not None:
+            flat1 = flatten_element(node1)
+            flat2 = flatten_element(node2)
+
+            for path in sorted(set(flat1) | set(flat2)):
+                before = flat1.get(path, "")
+                after = flat2.get(path, "")
+
+                if before != after:
+                    rows.append([
+                        "CHANGED",
+                        perm_type,
+                        perm_name,
+                        path,
+                        before,
+                        after
+                    ])
+
+        elif node1 is None:
+            for path, after in flatten_element(node2).items():
+                rows.append([
+                    "ADDED",
+                    perm_type,
+                    perm_name,
+                    path,
+                    "",
+                    after
+                ])
+
+        else:
+            for path, before in flatten_element(node1).items():
+                rows.append([
+                    "REMOVED",
+                    perm_type,
+                    perm_name,
+                    path,
+                    before,
+                    ""
+                ])
+
+    with open(output_csv, "w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow([
+            "change_type",
+            "permission_type",
+            "permission_name",
+            "path",
+            file1_name,
+            file2_name
+        ])
+        writer.writerows(rows)
+
+    print(f"Diff complete → {output_csv} ({len(rows)} rows)")
+
+
+# ---------------- Runner ----------------
+
+if __name__ == "__main__":
+    base_path = "/Users/manish.kumar/Documents/GitHub/crmtech-salesforce-platform/force-app/main/default/"
+    base_path1 = "/Users/manish.kumar/Documents/GitHub/crmtech-salesforce-platform/force-app/"
+    metadata_type = "profiles"
+
+    file1 = "10gen Support.profile-meta.xml"
+    file2 = "10gen Support Manager %28INSIDER%29.profile-meta.xml"
+
+    input1 = os.path.join(base_path, metadata_type, file1)
+    input2 = os.path.join(base_path, metadata_type, file2)
+    output = os.path.join(base_path1, "ProfileDiff.csv")
+
+    run_xml_diff_to_csv(input1, input2, output)
