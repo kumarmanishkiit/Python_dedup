@@ -1,0 +1,84 @@
+import xml.etree.ElementTree as ET
+import pandas as pd
+import os
+
+SF_NAMESPACE = {"sf": "http://soap.sforce.com/2006/04/metadata"}
+
+def parse_profile(profile_path):
+    """
+    Parse a Salesforce Profile XML and return:
+    { object_name: { permission_field: value } }
+    """
+    tree = ET.parse(profile_path)
+    root = tree.getroot()
+
+    profile_name = os.path.basename(profile_path).replace(".profile-meta.xml", "")
+    permissions = {}
+
+    for obj_perm in root.findall("sf:objectPermissions", SF_NAMESPACE):
+        object_name = obj_perm.find("sf:object", SF_NAMESPACE).text
+        permissions[object_name] = {}
+
+        for child in obj_perm:
+            tag = child.tag.split("}")[-1]
+            permissions[object_name][tag] = child.text
+
+    return profile_name, permissions
+
+
+def compare_profiles(profile_files):
+    all_data = {}
+    all_objects = set()
+    all_fields = set()
+
+    for file in profile_files:
+        profile_name, perms = parse_profile(file)
+        all_data[profile_name] = perms
+        all_objects.update(perms.keys())
+        for obj in perms.values():
+            all_fields.update(obj.keys())
+
+    rows = []
+
+    for obj in sorted(all_objects):
+        for field in sorted(all_fields):
+            values = {}
+            for profile, perms in all_data.items():
+                values[profile] = perms.get(obj, {}).get(field, "MISSING")
+
+            if len(set(values.values())) > 1:
+                row = {
+                    "Object": obj,
+                    "Permission": field,
+                }
+                row.update(values)
+                rows.append(row)
+
+    return pd.DataFrame(rows)
+
+
+def export_to_excel(df, output_file):
+    with pd.ExcelWriter(output_file, engine="openpyxl") as writer:
+        df.to_excel(writer, index=False, sheet_name="Object Permission Diff")
+
+
+
+# ---------------- Runner ----------------
+if __name__ == "__main__":
+    base_path = "/Users/manish.kumar/Documents/GitHub/sf/force-app/main/default/"
+    base_path1 = "/Users/manish.kumar/Documents/GitHub/sf/force-app/"
+    metadata_type = "profiles"
+
+    profile_files = [
+        os.path.join(base_path, metadata_type, "10gen Services.profile-meta.xml"),
+        os.path.join(base_path, metadata_type, "10gen Services Ops Admin %28INSIDER%29.profile-meta.xml"),
+        os.path.join(base_path, metadata_type, "10gen Services Managers.profile-meta.xml"),
+        os.path.join(base_path, metadata_type, "10gen Services Project Managers.profile-meta.xml"),
+        os.path.join(base_path, metadata_type, "10gen Services Specialist %28INSIDER%29.profile-meta.xml")
+    ]
+
+    output = os.path.join(base_path1, "Consulting_ProfileDiff.xlsx")
+
+    diff_df = compare_profiles(profile_files)
+    export_to_excel(diff_df, output)
+    print("Comparison complete. Excel file generated.")
